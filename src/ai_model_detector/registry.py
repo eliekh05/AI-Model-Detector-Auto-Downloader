@@ -9,6 +9,7 @@ the registry is always fetched fresh so new models appear automatically.
 import json
 import logging
 import re
+import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -103,6 +104,8 @@ class ModelInfo:
     categories: list[str] = field(default_factory=list)  # canonical task categories
     # "metadata" = HF pipeline/tags; "inferred" = name/description heuristics; "unknown" = none
     category_source: str = "unknown"
+    # "tag" = stated in the tag; "inferred_default" = assumed Ollama default; "unknown"
+    quantization_source: str = "unknown"
     known_issues: list[str] = field(default_factory=list)  # from community sources
     hf_downloads: int = 0  # Hugging Face download count (0 if N/A)
     ollama_pull_count: int = 0  # from Ollama library page
@@ -113,7 +116,9 @@ class ModelInfo:
 # ── helpers ───────────────────────────────────────────────────────────
 
 
-def _http_get(url: str, params: dict | None = None, timeout: int = REQUEST_TIMEOUT) -> str | None:
+def _http_get(
+    url: str, params: dict | None = None, timeout: int = REQUEST_TIMEOUT, *, quiet: bool = False
+) -> str | None:
     """Fetch URL with urllib.request. Returns response text or None on failure."""
     try:
         if params:
@@ -122,7 +127,7 @@ def _http_get(url: str, params: dict | None = None, timeout: int = REQUEST_TIMEO
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="replace")
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError) as exc:
-        logger.warning("HTTP request failed: %s — %s", url, exc)
+        (logger.debug if quiet else logger.warning)("HTTP request failed: %s — %s", url, exc)
         return None
 
 
@@ -276,7 +281,7 @@ def _fetch_ollama_library() -> list[ModelInfo]:
 
         for tag_name, size_gb in tag_entries:
             ram_gb, vram_gb = _ram_from_size(size_gb, has_gpu=True)
-            quant = _infer_quantization(tag_name)
+            quant, quant_src = _infer_quantization_with_source(tag_name)
 
             models.append(
                 ModelInfo(
@@ -287,6 +292,7 @@ def _fetch_ollama_library() -> list[ModelInfo]:
                     ram_required_gb=ram_gb,
                     vram_required_gb=vram_gb,
                     quantization=quant,
+                    quantization_source=quant_src,
                     description=description,
                     categories=categories,
                     category_source=category_source,
@@ -442,30 +448,34 @@ def infer_task_categories(
     return found, source
 
 
-def _infer_quantization(tag: str) -> str:
+# Longest / most specific first so e.g. "bf16" is not shadowed by "f16".
+_QUANT_TOKENS = (
+    "nvfp4", "mxfp4", "iq4_xs", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_0",
+    "q4_k_m", "q4_k_s", "q4_0", "q3_k_m", "q3_k_s", "q2_k",
+    "bf16", "fp16", "f16", "f32", "fp8", "int8", "int4",
+)
+
+
+def _infer_quantization_with_source(tag: str) -> tuple[str, str]:
+    """
+    Returns (quantization, source).
+
+    source = "tag"              → a quantization token appears in the tag itself
+             "inferred_default" → tag only has a size like "2b"; Ollama's usual default
+                                  (q4_0) is ASSUMED, not stated
+             "unknown"          → nothing to go on
+    """
     tag_lower = tag.lower()
-    for quant in [
-        "q8_0",
-        "q6_k",
-        "q5_k_m",
-        "q5_k_s",
-        "q5_0",
-        "q4_k_m",
-        "q4_k_s",
-        "q4_0",
-        "q3_k_m",
-        "q3_k_s",
-        "q2_k",
-        "f16",
-        "f32",
-        "bf16",
-        "iq4_xs",
-    ]:
+    for quant in _QUANT_TOKENS:
         if quant in tag_lower:
-            return quant
+            return quant, "tag"
     if re.search(r"\d+b", tag_lower):
-        return "q4_0"  # Ollama default quantization
-    return "unknown"
+        return "q4_0", "inferred_default"
+    return "unknown", "unknown"
+
+
+def _infer_quantization(tag: str) -> str:
+    return _infer_quantization_with_source(tag)[0]
 
 
 # ── Hugging Face supplemental data ───────────────────────────────────────────
@@ -564,8 +574,10 @@ def _fetch_local_ollama_models() -> list[ModelInfo]:
     Query the local Ollama instance (localhost:11434) for installed models.
     These are guaranteed pullable and have accurate size data.
     """
+    if shutil.which("ollama") is None:
+        return []  # nothing to query; avoids a pointless connection-refused warning
     try:
-        text = _http_get("http://localhost:11434/api/tags", timeout=3)
+        text = _http_get("http://localhost:11434/api/tags", timeout=3, quiet=True)
         if text is None:
             return []
         data = json.loads(text)
@@ -588,7 +600,8 @@ def _fetch_local_ollama_models() -> list[ModelInfo]:
                     size_gb=size_gb,
                     ram_required_gb=ram_gb,
                     vram_required_gb=vram_gb,
-                    quantization=_infer_quantization(tag),
+                    quantization=_infer_quantization_with_source(tag)[0],
+                    quantization_source=_infer_quantization_with_source(tag)[1],
                     description="Already installed locally",
                     categories=categories,
                     category_source=category_source,

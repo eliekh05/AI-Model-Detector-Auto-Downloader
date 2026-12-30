@@ -28,7 +28,14 @@ from .display import (
 from .downloader import list_installed_models, pull_model, start_ollama_serve
 from .registry import fetch_registry
 from .scanner import scan_system
-from .scorer import EvaluatedModel, RAMFit, partition_recommendations, rank_models, select_install_candidate
+from .scorer import (
+    EvaluatedModel,
+    RAMFit,
+    available_budget_gb,
+    partition_recommendations,
+    rank_models,
+    select_install_candidate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -405,12 +412,12 @@ def run() -> None:
     print_recommendations(
         ranked,
         top=args.top,
-        available_ram_gb=profile.ram.available_gb,
+        available_ram_gb=available_budget_gb(profile),
         verbose=args.verbose,
     )
 
     # ── Interactive download ──────────────────────────────────────────────────
-    _interactive_install(ranked, args.top, available_ram_gb=profile.ram.available_gb)
+    _interactive_install(ranked, args.top, available_ram_gb=available_budget_gb(profile))
 
     print(f"\n{_ansi('dim')}Done. Run {_ansi('cyan')}ollama run <model>{_ansi('reset')}{_ansi('dim')} to use an installed model.{_ansi('reset')}\n")
 

@@ -29,6 +29,8 @@ class CPUProfile:
     supports_avx2: bool
     supports_avx512: bool
     supports_f16c: bool
+    # ARM SIMD/ISA extensions (NEON, DotProd, I8MM ...). Empty on x86 or when undetected.
+    arm_features: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -36,6 +38,10 @@ class RAMProfile:
     total_gb: float
     available_gb: float
     speed_mhz: int | None  # may not be detectable on all platforms
+    # Apple Silicon only: estimated Metal GPU working-set limit (GB). None elsewhere.
+    gpu_budget_gb: float | None = None
+    # How available_gb was derived (shown to the user; it is an estimate, not a fact).
+    available_note: str = ""
 
 
 @dataclass
@@ -162,25 +168,89 @@ def _total_ram_bytes() -> int:
     return 0
 
 
+def _parse_vm_stat_available(vm_stat_text: str, page_size: int) -> int:
+    """
+    Estimate reclaimable RAM (bytes) from `vm_stat` output.
+
+    macOS deliberately fills "free" memory with file cache, so `Pages free` alone
+    makes almost every Mac look nearly out of RAM. Memory that can be reclaimed on
+    demand is free + speculative + inactive (this mirrors psutil's macOS notion of
+    "available"). Purgeable pages are NOT added: they are already counted inside
+    active/inactive, so adding them would double-count.
+    """
+    counted = {"Pages free": 0, "Pages speculative": 0, "Pages inactive": 0}
+    for line in vm_stat_text.splitlines():
+        for key in counted:
+            if line.startswith(key):
+                try:
+                    counted[key] = int(line.split(":")[1].strip().rstrip("."))
+                except (IndexError, ValueError):
+                    pass
+    return sum(counted.values()) * page_size
+
+
+def _metal_working_set_gb(total_gb: float) -> float:
+    """
+    Estimated Metal GPU working-set limit on Apple Silicon (unified memory).
+
+    Honors an explicit `iogpu.wired_limit_mb` override; otherwise uses the commonly
+    observed default of ~2/3 of RAM (<= 36 GB) or ~3/4 (larger). This is an
+    ESTIMATE of the OS default, not a value read from Metal.
+    """
+    wired_mb = _sysctl_int("iogpu.wired_limit_mb")
+    if wired_mb and wired_mb > 0:
+        return round(wired_mb / 1024, 2)
+    return round(total_gb * (0.75 if total_gb > 36 else 2 / 3), 2)
+
+
+def _is_apple_silicon() -> bool:
+    return platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+
+
+def _detect_arm_features() -> list[str]:
+    """ARM SIMD/ISA extensions relevant to CPU inference. Empty on non-ARM CPUs."""
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        return []
+    feats: list[str] = []
+    system = platform.system()
+    if system == "Darwin":
+        feats.append("NEON")  # Advanced SIMD is architecturally guaranteed on Apple's AArch64 cores
+        for label, key in (
+            ("FP16", "hw.optional.arm.FEAT_FP16"),
+            ("DotProd", "hw.optional.arm.FEAT_DotProd"),
+            ("I8MM", "hw.optional.arm.FEAT_I8MM"),
+            ("BF16", "hw.optional.arm.FEAT_BF16"),
+        ):
+            if _sysctl_int(key) == 1:
+                feats.append(label)
+    elif system == "Linux":
+        try:
+            with open("/proc/cpuinfo") as f:
+                for line in f:
+                    if line.lower().startswith("features"):
+                        toks = line.split(":", 1)[1].split()
+                        for tok, label in (
+                            ("asimd", "NEON"), ("fphp", "FP16"), ("asimddp", "DotProd"),
+                            ("i8mm", "I8MM"), ("bf16", "BF16"), ("sve", "SVE"),
+                        ):
+                            if tok in toks:
+                                feats.append(label)
+                        break
+        except OSError:
+            pass
+    return feats
+
+
 def _available_ram_bytes() -> int:
     """Return currently available RAM in bytes using platform APIs."""
     system = platform.system()
     if system == "Darwin":
-        # pagesize × pages_free + pages_active is approximate;
-        # use hw.memsize minus wired+active from vm_stat
         page_size = _sysctl_int("hw.pagesize") or 4096
         try:
             r = subprocess.run(
                 ["vm_stat"], capture_output=True, text=True, timeout=5, check=False,
             )
-            free = speculative = 0
-            for line in r.stdout.splitlines():
-                if "Pages free" in line:
-                    free = int(line.split(":")[1].strip().rstrip(".")) * page_size
-                elif "Pages speculative" in line:
-                    speculative = int(line.split(":")[1].strip().rstrip(".")) * page_size
-            # Available ≈ free + speculative (macOS keeps active in RAM but counts toward pressure)
-            avail = free + speculative
+            avail = _parse_vm_stat_available(r.stdout, page_size)
             if avail > 0:
                 return avail
         except Exception:
@@ -415,6 +485,7 @@ def _scan_cpu() -> CPUProfile:
         supports_avx2=flags["avx2"],
         supports_avx512=flags["avx512f"],
         supports_f16c=flags["f16c"],
+        arm_features=_detect_arm_features(),
     )
 
 
@@ -469,10 +540,14 @@ def _ram_speed_mhz() -> int | None:
 def _scan_ram() -> RAMProfile:
     total = _total_ram_bytes()
     available = _available_ram_bytes()
+    total_gb = round(total / (1024**3), 2)
+    on_mac = platform.system() == "Darwin"
     return RAMProfile(
-        total_gb=round(total / (1024**3), 2),
+        total_gb=total_gb,
         available_gb=round(available / (1024**3), 2),
         speed_mhz=_ram_speed_mhz(),
+        gpu_budget_gb=_metal_working_set_gb(total_gb) if _is_apple_silicon() else None,
+        available_note="reclaimable estimate: free + inactive + speculative" if on_mac else "",
     )
 
 

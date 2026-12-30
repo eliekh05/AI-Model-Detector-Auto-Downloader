@@ -116,6 +116,12 @@ _BYTES_PER_PARAM: dict[str, float] = {
     "q3_k_s": 0.38,
     "q2_k": 0.30,
     "iq4_xs": 0.48,
+    "fp16": 2.00,
+    "fp8": 1.00,
+    "int8": 1.00,
+    "int4": 0.50,
+    "nvfp4": 0.56,
+    "mxfp4": 0.53,
     "gguf": 0.55,
     "unknown": 0.55,  # assume Q4-class only for inference heuristics
 }
@@ -270,6 +276,24 @@ def estimate_memory(model: ModelInfo, profile: SystemProfile, gpu_tier: GPUTier)
     )
 
 
+def available_budget_gb(profile: SystemProfile) -> float:
+    """
+    Memory budget (GB) used for fit decisions.
+
+    Reclaimable RAM, further capped by the Apple Silicon Metal working-set limit when
+    one is known (unified memory: the GPU cannot use all of RAM).
+    """
+    ram = profile.ram
+    budget = ram.available_gb
+    if ram.gpu_budget_gb:
+        budget = min(budget, ram.gpu_budget_gb)
+    return budget
+
+
+def _is_arm_cpu(cpu) -> bool:
+    return cpu.architecture.lower().startswith(("arm", "aarch"))
+
+
 def _classify_fit(total_required: float, profile: SystemProfile) -> RAMFit:
     """Map required GB onto FITS / TIGHT / RISKY / DOES_NOT_FIT using total vs available RAM.
 
@@ -278,7 +302,7 @@ def _classify_fit(total_required: float, profile: SystemProfile) -> RAMFit:
     account for all runtime/context/OS allocations at load time.
     """
     total_ram = profile.ram.total_gb
-    avail_ram = profile.ram.available_gb
+    avail_ram = available_budget_gb(profile)
 
     # Require meaningful headroom (>5% of available) for FITS
     if total_required < avail_ram * 0.95:
@@ -415,7 +439,10 @@ def _estimate_tokens_per_sec(
     freq_ghz = max(profile.cpu.frequency_max_mhz / 1000.0, 1.0) if profile.cpu.frequency_max_mhz > 0 else 2.0
     cores = profile.cpu.cores_physical or 4
 
-    if profile.cpu.supports_avx2:
+    if _is_arm_cpu(profile.cpu):
+        # NEON is baseline on AArch64; AVX does not apply to ARM CPUs.
+        avx_factor = 1.0 if "NEON" in profile.cpu.arm_features else 0.7
+    elif profile.cpu.supports_avx2:
         avx_factor = 1.0
     elif profile.cpu.supports_avx:
         avx_factor = 0.7
@@ -492,6 +519,7 @@ class EvaluatedModel:
     # Separated concerns
     installable: bool = True  # pullable via ollama
     runtime_compatible: bool = True
+    ollama_installed: bool = True  # False → runtime compatibility is unverified
     acceleration: AccelerationStatus = AccelerationStatus.CPU_ONLY
     gpu_detected: bool = False
     performance_basis: PerformanceBasis = PerformanceBasis.UNKNOWN
@@ -580,7 +608,12 @@ def evaluate_model(model: ModelInfo, profile: SystemProfile) -> EvaluatedModel:
 
     # ── Runtime compatibility (theoretical: format is GGUF which backends support) ─
     runtime_compatible = True
-    if installable:
+    if not profile.ollama_installed:
+        warnings.append(
+            "Runtime unverified: Ollama is not installed on this machine "
+            "(GGUF format is supported by Ollama/llama.cpp, but nothing here has been run)."
+        )
+    elif installable:
         explanation.append("Runtime: Ollama/llama.cpp-class backend supports GGUF format.")
     else:
         explanation.append(
@@ -616,7 +649,7 @@ def evaluate_model(model: ModelInfo, profile: SystemProfile) -> EvaluatedModel:
         if mem.source == "param_inference" and total_req_gb > 0:
             explanation.append(
                 f"Param-based heuristic suggests ~{total_req_gb:.1f} GB may be needed "
-                f"({profile.ram.available_gb:.1f} GB available / {profile.ram.total_gb:.1f} GB total) "
+                f"({available_budget_gb(profile):.1f} GB available / {profile.ram.total_gb:.1f} GB total) "
                 f"— confidence {mem.confidence.value}."
             )
             if total_req_gb > profile.ram.total_gb:
@@ -624,27 +657,27 @@ def evaluate_model(model: ModelInfo, profile: SystemProfile) -> EvaluatedModel:
                     f"Inferred requirement (~{total_req_gb:.1f} GB) exceeds installed RAM "
                     f"({profile.ram.total_gb:.1f} GB) — likely DOES_NOT_FIT if size were known."
                 )
-            elif total_req_gb > profile.ram.available_gb:
+            elif total_req_gb > available_budget_gb(profile):
                 warnings.append(
                     f"Inferred requirement (~{total_req_gb:.1f} GB) exceeds currently available RAM "
-                    f"({profile.ram.available_gb:.1f} GB)."
+                    f"({available_budget_gb(profile):.1f} GB)."
                 )
     elif ram_fit == RAMFit.FITS:
-        headroom = profile.ram.available_gb - total_req_gb
+        headroom = available_budget_gb(profile) - total_req_gb
         explanation.append(
             f"RAM: estimated {total_req_gb:.1f} GB needed, "
-            f"{profile.ram.available_gb:.1f} GB available / {profile.ram.total_gb:.1f} GB total — "
+            f"{available_budget_gb(profile):.1f} GB available / {profile.ram.total_gb:.1f} GB total — "
             f"FITS ({headroom:.1f} GB headroom). Confidence: {mem.confidence.value}."
         )
     elif ram_fit == RAMFit.TIGHT:
         explanation.append(
-            f"RAM: estimated {total_req_gb:.1f} GB needed, {profile.ram.available_gb:.1f} GB available — TIGHT fit."
+            f"RAM: estimated {total_req_gb:.1f} GB needed, {available_budget_gb(profile):.1f} GB available — TIGHT fit."
         )
         warnings.append("May be slow or unstable under memory pressure.")
     elif ram_fit == RAMFit.RISKY:
         warnings.append(
             f"RAM: estimated {total_req_gb:.1f} GB needed but only "
-            f"{profile.ram.available_gb:.1f} GB currently free "
+            f"{available_budget_gb(profile):.1f} GB currently free "
             f"({profile.ram.total_gb:.1f} GB total). RISKY — expect paging."
         )
     elif ram_fit == RAMFit.OVER:
@@ -714,7 +747,12 @@ def evaluate_model(model: ModelInfo, profile: SystemProfile) -> EvaluatedModel:
 
     # ── CPU instruction sets ────────────────────────────────────────────────
     cpu = profile.cpu
-    if cpu.supports_avx2:
+    if _is_arm_cpu(cpu):
+        if cpu.arm_features:
+            explanation.append(f"ARM CPU — SIMD: {', '.join(cpu.arm_features)} (AVX is x86-only, not applicable).")
+        else:
+            explanation.append("ARM CPU — SIMD extensions not detected (AVX is x86-only, not applicable).")
+    elif cpu.supports_avx2:
         explanation.append("AVX2 supported — optimized quantized CPU inference.")
     elif cpu.supports_avx:
         explanation.append("AVX supported (no AVX2) — basic SIMD acceleration.")
@@ -806,6 +844,7 @@ def evaluate_model(model: ModelInfo, profile: SystemProfile) -> EvaluatedModel:
         disqualified=disqualified,
         installable=installable,
         runtime_compatible=runtime_compatible,
+        ollama_installed=profile.ollama_installed,
         acceleration=accel,
         gpu_detected=gpu_detected,
         performance_basis=perf_basis,

@@ -105,6 +105,36 @@ def print_banner() -> None:
 # ── System profile ──────────────────────────────────────────────────────
 
 
+def _avail_note(profile) -> str:
+    return "(" + (profile.ram.available_note or "snapshot at scan time") + ")"
+
+
+def _cpu_extensions_str(cpu) -> str:
+    if cpu.architecture.lower().startswith(("arm", "aarch")):
+        return " ".join(cpu.arm_features) or "ARM (SIMD features not detected)"
+    x86 = [
+        f for f, ok in (
+            ("AVX", cpu.supports_avx), ("AVX2", cpu.supports_avx2),
+            ("AVX-512", cpu.supports_avx512), ("F16C", cpu.supports_f16c),
+        ) if ok
+    ]
+    return " ".join(x86) or "None detected"
+
+
+def _runtime_str(sm) -> str:
+    if not getattr(sm, "ollama_installed", True):
+        return "unverified (Ollama not installed)"
+    return "yes" if sm.runtime_compatible else "no"
+
+
+def _quant_str(m) -> str:
+    if m.quantization == "unknown":
+        return "quant unknown"
+    if getattr(m, "quantization_source", "unknown") == "inferred_default":
+        return f"{m.quantization} (assumed default)"
+    return m.quantization
+
+
 def print_system_profile(profile: SystemProfile) -> None:
     print(_bold(_cyan("System Profile")))
     print("-" * 60)
@@ -114,23 +144,18 @@ def print_system_profile(profile: SystemProfile) -> None:
         ("Architecture", profile.os_arch),
         ("CPU", profile.cpu.brand[:60]),
         ("CPU Cores", f"{profile.cpu.cores_physical}P / {profile.cpu.cores_logical}L"),
-        (
-            "CPU Extensions",
-            " ".join(
-                f
-                for f, ok in [
-                    ("AVX", profile.cpu.supports_avx),
-                    ("AVX2", profile.cpu.supports_avx2),
-                    ("AVX-512", profile.cpu.supports_avx512),
-                    ("F16C", profile.cpu.supports_f16c),
-                ]
-                if ok
-            )
-            or "None detected",
-        ),
+        ("CPU Extensions", _cpu_extensions_str(profile.cpu)),
         ("RAM Total", f"{profile.ram.total_gb:.1f} GB"),
-        ("RAM Available", f"{profile.ram.available_gb:.1f} GB {_dim('(snapshot at scan time)')}"),
+        (
+            "RAM Available",
+            f"{profile.ram.available_gb:.1f} GB {_dim(_avail_note(profile))}",
+        ),
     ]
+    if profile.ram.gpu_budget_gb:
+        rows.append((
+            "GPU memory budget",
+            f"{profile.ram.gpu_budget_gb:.1f} GB {_dim('(estimated Metal working-set limit)')}",
+        ))
     if profile.ram.speed_mhz:
         rows.append(("RAM Speed", f"{profile.ram.speed_mhz} MHz"))
 
@@ -313,7 +338,7 @@ def _model_card_lines(
     lines: list[str] = []
 
     size_str = f"{m.size_gb:.1f} GB" if m.size_gb > 0 else "size unknown"
-    quant_str = m.quantization if m.quantization != "unknown" else "quant unknown"
+    quant_str = _quant_str(m)
     params_str = f"~{sm.params_b:g}B" if sm.params_b is not None else "unknown"
     lines.append(
         f"{_dim('Size:')} {size_str}  "
@@ -330,7 +355,7 @@ def _model_card_lines(
 
     lines.append(
         f"{_dim('Pullable:')} {'yes' if sm.installable else 'no'}  "
-        f"{_dim('Runtime compatible:')} {'yes' if sm.runtime_compatible else 'no'}  "
+        f"{_dim('Runtime:')} {_runtime_str(sm)}  "
         f"{_dim('Hardware fit:')} {_ram_fit_badge(sm.ram_fit)}  "
         f"{_dim('Mem confidence:')} {_confidence_badge(sm.memory_confidence)}"
     )
