@@ -188,3 +188,38 @@ def test_long_line_is_wrapped_not_truncated(monkeypatch, capsys):
     out = capsys.readouterr().out
     for word in ("disk/weight", "accel=metal_apple", "perf=estimated"):
         assert word in out
+
+
+# ── cloud-hosted tags are not local candidates ─────────────────────────────────
+
+
+@pytest.mark.parametrize("tag", ["cloud", "Cloud", "480b-cloud", "120b-cloud", "q4_k_m-cloud"])
+def test_cloud_tags_are_detected(tag):
+    assert registry._is_remote_tag(tag)
+
+
+@pytest.mark.parametrize("tag", ["3b", "8b-q4_k_m", "latest", "cloudy", "scloud", "cloud-7b"])
+def test_local_tags_are_not_flagged(tag):
+    assert not registry._is_remote_tag(tag)
+
+
+def test_rank_models_never_returns_cloud_hosted_models():
+    from ai_model_detector.scorer import rank_models
+
+    remote = make_model("glm-5.3", "cloud", size_gb=1.0, quantization="q4_k_m")
+    remote.remote_hosted = True
+    local = make_model("qwen3", "8b-q4_k_m", size_gb=4.9, quantization="q4_k_m")
+    ranked = rank_models([remote, local], profile_m_series(), top_n=10)
+    assert [r.model.full_tag for r in ranked] == ["qwen3:8b-q4_k_m"]
+
+
+def test_cli_notes_how_many_cloud_tags_were_excluded():
+    from ai_model_detector.cli import _remote_note
+
+    a = make_model("a", "cloud")
+    a.remote_hosted = True
+    b = make_model("b", "120b-cloud")
+    b.remote_hosted = True
+    c = make_model("c", "3b")
+    assert "2 cloud-hosted tag(s) excluded" in _remote_note([a, b, c])
+    assert _remote_note([c]) is None

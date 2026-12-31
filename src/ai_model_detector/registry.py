@@ -109,6 +109,9 @@ class ModelInfo:
     quantization_source: str = "unknown"
     # "registry_manifest" = summed from the Ollama registry manifest; "unknown" = not resolved
     size_source: str = "unknown"
+    # True for tags served from Ollama's servers (e.g. ":cloud", "480b-cloud"): they never
+    # run on this machine, so a local-hardware recommender must not suggest them.
+    remote_hosted: bool = False
     known_issues: list[str] = field(default_factory=list)  # from community sources
     hf_downloads: int = 0  # Hugging Face download count (0 if N/A)
     ollama_pull_count: int = 0  # from Ollama library page
@@ -117,6 +120,12 @@ class ModelInfo:
 
 
 # ── helpers ───────────────────────────────────────────────────────────
+
+
+def _is_remote_tag(tag: str) -> bool:
+    """True for Ollama cloud-hosted tags such as 'cloud' or '480b-cloud'."""
+    t = tag.lower()
+    return t == "cloud" or t.endswith("-cloud")
 
 
 def _http_get(
@@ -307,6 +316,7 @@ def _fetch_ollama_library() -> list[ModelInfo]:
                     ollama_pull_count=pull_count,
                     source="ollama",
                     ollama_pullable=True,
+                    remote_hosted=_is_remote_tag(tag_name),
                 )
             )
 
@@ -610,6 +620,7 @@ def _fetch_local_ollama_models() -> list[ModelInfo]:
                     vram_required_gb=vram_gb,
                     quantization=_infer_quantization_with_source(tag)[0],
                     quantization_source=_infer_quantization_with_source(tag)[1],
+                    remote_hosted=_is_remote_tag(tag),
                     description="Already installed locally",
                     categories=categories,
                     category_source=category_source,
@@ -696,7 +707,7 @@ def resolve_sizes(models: list[ModelInfo], *, max_models: int = 250, workers: in
         if m.ollama_pullable
         and m.source == "ollama"
         and m.size_gb <= 0
-        and "cloud" not in m.tag.lower()
+        and not _is_remote_tag(m.tag)
     ][:max_models]
     if not todo:
         return 0

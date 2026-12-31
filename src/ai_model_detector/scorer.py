@@ -1041,6 +1041,8 @@ def rank_models(
     category_filter: str | None = None,
 ) -> list[EvaluatedModel]:
     """Evaluate and order models by compatibility classifications (no numeric score)."""
+    # Cloud-hosted tags run on Ollama's servers, not on this hardware: not candidates.
+    models = [m for m in models if not m.remote_hosted]
     if category_filter:
         from .registry import normalize_category
 

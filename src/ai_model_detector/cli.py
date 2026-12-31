@@ -69,6 +69,14 @@ def _prompt_choice(prompt: str, choices: list[str], default: str = "") -> str:
     return default
 
 
+def _remote_note(models) -> str | None:
+    """One-line explanation when cloud-hosted tags were left out of the candidates."""
+    n = sum(1 for m in models if getattr(m, "remote_hosted", False))
+    if not n:
+        return None
+    return f"{n} cloud-hosted tag(s) excluded: they run on Ollama's servers, not on this machine."
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ai-model-detector",
@@ -355,6 +363,9 @@ def run() -> None:
         sys.exit(1)
 
     print(f"\n{_ansi('dim')}Registry loaded: {len(registry)} model variants from live sources{_ansi('reset')}")
+    note = _remote_note(registry)
+    if note:
+        print(f"{_ansi('dim')}{note}{_ansi('reset')}")
 
     # ── Evaluate & recommend ─────────────────────────────────────────────────
     with spinner("Evaluating models against your hardware…"):
