@@ -5,6 +5,8 @@ Uses ANSI escape codes for color when the terminal supports it.
 Falls back to plain text when output is not a TTY.
 """
 
+import re
+import shutil
 import sys
 import threading
 
@@ -338,6 +340,8 @@ def _model_card_lines(
     lines: list[str] = []
 
     size_str = f"{m.size_gb:.1f} GB" if m.size_gb > 0 else "size unknown"
+    if m.size_gb > 0 and getattr(m, "size_source", "unknown") == "registry_manifest":
+        size_str += " (registry)"
     quant_str = _quant_str(m)
     params_str = f"~{sm.params_b:g}B" if sm.params_b is not None else "unknown"
     lines.append(
@@ -432,8 +436,42 @@ def _model_card_lines(
 # ── Print model card ────────────────────────────────────────────────────
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _visible_len(text: str) -> int:
+    return len(_ANSI_RE.sub("", text))
+
+
+def _wrap_ansi(line: str, width: int, indent: str = "  ") -> list[str]:
+    """Word-wrap `line` to `width` visible columns; ANSI codes count as zero width."""
+    if _visible_len(line) <= width:
+        return [line]
+    out: list[str] = []
+    current = ""
+    for token in line.split(" "):
+        candidate = token if not current else f"{current} {token}"
+        if current and _visible_len(candidate) > width:
+            out.append(current)
+            current = indent + token
+        else:
+            current = candidate
+        # hard-split a single token that is itself too long
+        while _visible_len(current) > width and " " not in current.strip():
+            plain = _ANSI_RE.sub("", current)
+            out.append(plain[:width])
+            current = indent + plain[width:]
+    out.append(current)
+    return out
+
+
+def _card_width() -> int:
+    cols = shutil.get_terminal_size((100, 24)).columns
+    return max(40, min(cols - 4, 110))
+
+
 def _print_card(title: str, body_lines: list[str], border_style: str = "dim") -> None:
-    """Print a model card with a border."""
+    """Print a model card; long lines wrap so the right border always lines up."""
     color_func = {
         "red": _red,
         "green": _green,
@@ -443,23 +481,21 @@ def _print_card(title: str, body_lines: list[str], border_style: str = "dim") ->
     }.get(border_style, _dim)
 
     border_char = "─"
-    width = 60
+    width = _card_width()
+    inner = width - 2  # one space of padding on each side
+
+    def row(text: str) -> None:
+        pad = max(0, inner - _visible_len(text))
+        print(color_func("│ ") + text + " " * pad + color_func(" │"))
+
     print()
     print(color_func(f"┌{border_char * width}┐"))
-    # Truncate title to fit
-    title_display = title[:width - 2]
-    padding = width - len(title_display.replace("\033[", "").replace("[0m", ""))
-    print(color_func(f"│ {_bold(title_display)}{' ' * max(0, padding - 1)}│"))
+    for seg in _wrap_ansi(title, inner):
+        row(_bold(seg) if seg == title else seg)
     print(color_func(f"├{border_char * width}┤"))
     for line in body_lines:
-        # Strip ANSI for width calculation
-        clean = line
-        for code in ["\033[0m", "\033[1m", "\033[2m", "\033[31m", "\033[32m",
-                      "\033[33m", "\033[35m", "\033[36m"]:
-            clean = clean.replace(code, "")
-        vis_len = len(clean)
-        pad = max(0, width - vis_len - 2)
-        print(color_func("│ ") + line + " " * pad + color_func("│"))
+        for seg in _wrap_ansi(line, inner):
+            row(seg)
     print(color_func(f"└{border_char * width}┘"))
 
 

@@ -491,6 +491,11 @@ def _estimate_tokens_per_sec(
     if ram_fit == RAMFit.UNKNOWN and params_b is None:
         return 0.0, Confidence.UNKNOWN, PerformanceBasis.UNKNOWN
 
+    # Speed derived only from a parameter count in the name (no known file size)
+    # is a rough inference, however good the accelerator is.
+    if basis == PerformanceBasis.INFERRED or model.size_gb <= 0:
+        confidence = Confidence.LOW
+
     return round(base_tps, 1), confidence, basis
 
 

@@ -13,6 +13,7 @@ import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -106,6 +107,8 @@ class ModelInfo:
     category_source: str = "unknown"
     # "tag" = stated in the tag; "inferred_default" = assumed Ollama default; "unknown"
     quantization_source: str = "unknown"
+    # "registry_manifest" = summed from the Ollama registry manifest; "unknown" = not resolved
+    size_source: str = "unknown"
     known_issues: list[str] = field(default_factory=list)  # from community sources
     hf_downloads: int = 0  # Hugging Face download count (0 if N/A)
     ollama_pull_count: int = 0  # from Ollama library page
@@ -117,13 +120,18 @@ class ModelInfo:
 
 
 def _http_get(
-    url: str, params: dict | None = None, timeout: int = REQUEST_TIMEOUT, *, quiet: bool = False
+    url: str,
+    params: dict | None = None,
+    timeout: int = REQUEST_TIMEOUT,
+    *,
+    quiet: bool = False,
+    headers: dict[str, str] | None = None,
 ) -> str | None:
     """Fetch URL with urllib.request. Returns response text or None on failure."""
     try:
         if params:
             url = url + "?" + urllib.parse.urlencode(params)
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="replace")
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError) as exc:
@@ -615,7 +623,96 @@ def _fetch_local_ollama_models() -> list[ModelInfo]:
         return []
 
 
-def fetch_registry(include_hf: bool = True) -> list[ModelInfo]:
+
+# ── Size resolution via the Ollama registry (OCI manifest) ─────────────────────
+
+OLLAMA_REGISTRY_URL = "https://registry.ollama.ai/v2"
+_MANIFEST_ACCEPT = "application/vnd.docker.distribution.manifest.v2+json"
+# A real weights layer is never smaller than this; tiny/absent layers mean the tag has
+# no local weights (e.g. remote/cloud-hosted tags) and must stay UNKNOWN.
+_MIN_WEIGHTS_BYTES = 8 * 1024 * 1024
+_WEIGHT_LAYER_TYPES = (
+    "application/vnd.ollama.image.model",
+    "application/vnd.ollama.image.projector",
+    "application/vnd.ollama.image.adapter",
+)
+
+
+def _manifest_url(name: str, tag: str) -> str:
+    repo = name if "/" in name else f"library/{name}"
+    return f"{OLLAMA_REGISTRY_URL}/{repo}/manifests/{tag}"
+
+
+def _parse_manifest_size_gb(manifest_text: str) -> float | None:
+    """
+    Sum the weight layers (model + projector + adapter) of an Ollama manifest, in GB.
+
+    Returns None unless a real weights layer is present, so remote-hosted tags and
+    malformed manifests stay UNKNOWN instead of looking tiny.
+    """
+    try:
+        data = json.loads(manifest_text)
+        layers = data.get("layers")
+        if not isinstance(layers, list):
+            return None
+        total = 0
+        has_model_layer = False
+        for layer in layers:
+            if not isinstance(layer, dict):
+                continue
+            media = str(layer.get("mediaType", ""))
+            if media not in _WEIGHT_LAYER_TYPES:
+                continue
+            size = int(layer.get("size", 0))
+            if media == _WEIGHT_LAYER_TYPES[0] and size >= _MIN_WEIGHTS_BYTES:
+                has_model_layer = True
+            total += size
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if not has_model_layer:
+        return None
+    return round(total / (1024**3), 3)
+
+
+def _resolve_one_size(model: ModelInfo) -> float | None:
+    text = _http_get(
+        _manifest_url(model.name, model.tag),
+        timeout=6,
+        quiet=True,
+        headers={"Accept": _MANIFEST_ACCEPT},
+    )
+    return _parse_manifest_size_gb(text) if text else None
+
+
+def resolve_sizes(models: list[ModelInfo], *, max_models: int = 250, workers: int = 8) -> int:
+    """
+    Fill in missing weight sizes from the Ollama registry. Mutates `models`, returns the
+    number resolved. Only touches pullable Ollama-library variants whose size is unknown;
+    anything that cannot be resolved stays unknown (never guessed).
+    """
+    todo = [
+        m
+        for m in models
+        if m.ollama_pullable
+        and m.source == "ollama"
+        and m.size_gb <= 0
+        and "cloud" not in m.tag.lower()
+    ][:max_models]
+    if not todo:
+        return 0
+    resolved = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for model, size in zip(todo, pool.map(_resolve_one_size, todo), strict=True):
+            if size is None or size <= 0:
+                continue
+            model.size_gb = size
+            model.ram_required_gb, model.vram_required_gb = _ram_from_size(size, has_gpu=True)
+            model.size_source = "registry_manifest"
+            resolved += 1
+    return resolved
+
+
+def fetch_registry(include_hf: bool = True, resolve_model_sizes: bool = True) -> list[ModelInfo]:
     """
     Fetch the complete, live model registry from Ollama + optional HF.
     Returns a list of ModelInfo objects sorted by popularity.
@@ -640,6 +737,10 @@ def fetch_registry(include_hf: bool = True) -> list[ModelInfo]:
 
     known_issues = _fetch_known_issues()
     logger.info("Loaded %d known issue keywords", len(known_issues))
+
+    if resolve_model_sizes:
+        n = resolve_sizes(ollama_models)
+        logger.info("Resolved %d model sizes from the Ollama registry", n)
 
     all_models = ollama_models + hf_models
     for m in all_models:
