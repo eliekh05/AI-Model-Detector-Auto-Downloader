@@ -466,12 +466,12 @@ def infer_task_categories(
     return found, source
 
 
-# Longest / most specific first so e.g. "bf16" is not shadowed by "f16".
-_QUANT_TOKENS = (
-    "nvfp4", "mxfp4", "iq4_xs", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_0",
-    "q4_k_m", "q4_k_s", "q4_0", "q3_k_m", "q3_k_s", "q2_k",
-    "bf16", "fp16", "f16", "f32", "fp8", "int8", "int4",
+# Non-GGUF-style formats, matched as whole tokens so "bf16" is not read as "f16".
+_EXPLICIT_QUANT_RE = re.compile(
+    r"(?<![a-z0-9])(nvfp4|mxfp4|bf16|fp16|f16|f32|fp8|int8|int4)(?![a-z0-9])"
 )
+# GGUF-style: q4_0, q4_k, q4_k_m, q5_1, q2_0, iq2_xxs ... (whole token only)
+_GGUF_QUANT_RE = re.compile(r"(?<![a-z0-9])(i?q\d(?:_[a-z0-9]+)*)(?![a-z0-9])")
 
 
 def _infer_quantization_with_source(tag: str) -> tuple[str, str]:
@@ -484,9 +484,10 @@ def _infer_quantization_with_source(tag: str) -> tuple[str, str]:
              "unknown"          → nothing to go on
     """
     tag_lower = tag.lower()
-    for quant in _QUANT_TOKENS:
-        if quant in tag_lower:
-            return quant, "tag"
+    for pattern in (_GGUF_QUANT_RE, _EXPLICIT_QUANT_RE):
+        m = pattern.search(tag_lower)
+        if m:
+            return m.group(1), "tag"
     if re.search(r"\d+b", tag_lower):
         return "q4_0", "inferred_default"
     return "unknown", "unknown"

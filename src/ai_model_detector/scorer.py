@@ -151,7 +151,14 @@ def parse_param_count_b(model: ModelInfo) -> float | None:
 
 
 def _bytes_per_param(quant: str) -> float:
-    return _BYTES_PER_PARAM.get(quant.lower(), _BYTES_PER_PARAM["unknown"])
+    q = quant.lower()
+    if q in _BYTES_PER_PARAM:
+        return _BYTES_PER_PARAM[q]
+    m = re.match(r"i?q(\d)", q)
+    if m:
+        # Unlisted GGUF-style quant: nominal bits + ~0.5 bit block-scale overhead (heuristic).
+        return round((int(m.group(1)) + 0.5) / 8, 3)
+    return _BYTES_PER_PARAM["unknown"]
 
 
 def _infer_size_gb_from_params(params_b: float, quant: str) -> float:

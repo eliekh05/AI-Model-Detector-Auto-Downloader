@@ -11,6 +11,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from enum import Enum
@@ -27,6 +28,50 @@ def _clean(text: str) -> str:
     return _ANSI_ESCAPE.sub("", text).strip()
 
 
+# Ollama redraws its progress display with "cursor to column 1" / "cursor up" codes
+# instead of newlines, so one read "line" can hold many frames.
+_FRAME_SPLIT = re.compile(r"\x1b\[1G|\x1b\[[0-9]*A|\r|\n")
+_SPINNER_CHARS = re.compile(r"[\u2800-\u28ff]")
+_CANCEL_MESSAGE = "Download cancelled. Pulling the same model again normally resumes where it stopped."
+
+
+def _progress_frames(raw: str) -> list[str]:
+    """Split raw ollama output into individual, ANSI-free display frames."""
+    frames = []
+    for part in _FRAME_SPLIT.split(raw):
+        cleaned = _ANSI_ESCAPE.sub("", part).strip()
+        if cleaned:
+            frames.append(cleaned)
+    return frames
+
+
+class _FrameFilter:
+    """
+    For piped output only: drop spinner-only repeats and throttle progress-bar redraws
+    so the log shows each status once and progress every ~5%.
+    """
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+        self._last_pct: dict[str, int] = {}
+
+    def accept(self, frame: str) -> bool:
+        norm = _SPINNER_CHARS.sub("", frame).strip()
+        m = re.search(r"(\d+)%", norm)
+        if not m:
+            if norm in self._seen:
+                return False
+            self._seen.add(norm)
+            return True
+        key = norm[: m.start()].strip()
+        pct = int(m.group(1))
+        last = self._last_pct.get(key)
+        if last is None or pct >= last + 5 or (pct == 100 and last != 100):
+            self._last_pct[key] = pct
+            return True
+        return False
+
+
 class DownloadResult(Enum):
     SUCCESS = "success"
     ALREADY_EXISTS = "already_exists"
@@ -35,8 +80,18 @@ class DownloadResult(Enum):
     CANCELLED = "cancelled"
 
 
+def _model_listed(list_output: str, model_tag: str) -> bool:
+    """True if `name:tag` is an exact entry in `ollama list` output (no substring matching)."""
+    want = model_tag if ":" in model_tag else f"{model_tag}:latest"
+    for line in list_output.splitlines()[1:]:  # first line is the header
+        parts = line.split()
+        if parts and parts[0] == want:
+            return True
+    return False
+
+
 def _ollama_model_exists(model_tag: str) -> bool:
-    """Check if a model is already pulled via `ollama list`."""
+    """Check if this exact model tag is already pulled via `ollama list`."""
     try:
         result = subprocess.run(
             ["ollama", "list"],
@@ -44,9 +99,27 @@ def _ollama_model_exists(model_tag: str) -> bool:
             text=True,
             timeout=10,
         )
-        return model_tag.split(":")[0] in result.stdout
+        return _model_listed(result.stdout, model_tag)
     except Exception:
         return False
+
+
+def _pull_passthrough(model_tag: str) -> tuple[DownloadResult, str]:
+    """Run `ollama pull` attached to the terminal so Ollama draws its own progress bar."""
+    try:
+        proc = subprocess.run(["ollama", "pull", model_tag], check=False)
+    except KeyboardInterrupt:
+        return DownloadResult.CANCELLED, _CANCEL_MESSAGE
+    except OSError as exc:
+        return DownloadResult.PULL_FAILED, f"Could not run ollama: {exc}"
+    if proc.returncode == 0:
+        return DownloadResult.SUCCESS, f"Model '{model_tag}' downloaded successfully."
+    if proc.returncode in (130, -2):  # child ended by Ctrl-C
+        return DownloadResult.CANCELLED, _CANCEL_MESSAGE
+    return (
+        DownloadResult.PULL_FAILED,
+        f"ollama pull exited with code {proc.returncode} (its error output is shown above).",
+    )
 
 
 def _get_ollama_install_instructions() -> str:
@@ -91,6 +164,7 @@ def pull_model(
     model_tag: str,
     on_output: Callable[[str], None] | None = None,
     check_existing: bool = True,
+    passthrough: bool | None = None,
 ) -> tuple[DownloadResult, str]:
     """
     Pull a model using `ollama pull`.
@@ -99,6 +173,8 @@ def pull_model(
         model_tag:       Full model tag, e.g. "llama3.2:3b"
         on_output:       Optional callback for streaming pull output lines.
         check_existing:  Skip pull if model is already present.
+        passthrough:     Attach ollama to the terminal (its native progress bar). Defaults to
+                         True when running in a terminal with no on_output callback.
 
     Returns:
         (DownloadResult, message)
@@ -113,6 +189,13 @@ def pull_model(
 
     logger.info("Starting ollama pull for %s", model_tag)
 
+    if passthrough is None:
+        passthrough = on_output is None and sys.stdout.isatty()
+    if passthrough:
+        return _pull_passthrough(model_tag)
+
+    frame_filter = _FrameFilter()
+    process = None
     try:
         process = subprocess.Popen(
             ["ollama", "pull", model_tag],
@@ -125,11 +208,10 @@ def pull_model(
         output_lines: list[str] = []
 
         for line in process.stdout:  # type: ignore[union-attr]
-            cleaned = _clean(line)
-            if cleaned:  # skip blank / pure-escape lines
-                output_lines.append(cleaned)
-                if on_output:
-                    on_output(cleaned)
+            for frame in _progress_frames(line):
+                output_lines.append(frame)
+                if on_output and frame_filter.accept(frame):
+                    on_output(frame)
 
         process.wait()
 
@@ -142,11 +224,12 @@ def pull_model(
         return DownloadResult.PULL_FAILED, f"ollama pull failed:\n{err}"
 
     except KeyboardInterrupt:
-        try:
-            process.terminate()
-        except Exception:
-            pass
-        return DownloadResult.CANCELLED, "Download cancelled by user."
+        if process is not None:
+            try:
+                process.terminate()
+            except Exception:
+                pass
+        return DownloadResult.CANCELLED, _CANCEL_MESSAGE
 
     except Exception as exc:
         logger.exception("Unexpected error during pull")

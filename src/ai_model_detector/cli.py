@@ -25,7 +25,7 @@ from .display import (
     print_system_profile,
     spinner,
 )
-from .downloader import list_installed_models, pull_model, start_ollama_serve
+from .downloader import DownloadResult, list_installed_models, pull_model, start_ollama_serve
 from .registry import fetch_registry
 from .scanner import scan_system
 from .scorer import (
@@ -136,15 +136,26 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _confirm_and_pull(target: str) -> None:
-    """Always require confirmation before downloading."""
+def _confirm_and_pull(target: str) -> str | None:
+    """Pull `target`. Returns the tag if it is now installed, otherwise None."""
     start_ollama_serve()
     print(f"\n{_ansi('cyan')}Pulling {target}…{_ansi('reset')}  (this may take a while)\n")
-    result, msg = pull_model(
-        target,
-        on_output=lambda line: print(f"  {_ansi('dim')}{line}{_ansi('reset')}"),
-    )
+    # In a terminal, let Ollama draw its own progress bar; when piped, print filtered lines.
+    printer = None if sys.stdout.isatty() else (lambda line: print(f"  {line}"))
+    result, msg = pull_model(target, on_output=printer)
     print_download_result(result, msg)
+    if result in (DownloadResult.SUCCESS, DownloadResult.ALREADY_EXISTS):
+        return target
+    return None
+
+
+def _print_done(installed: str | None) -> None:
+    """Closing hint — only when a model is actually installed."""
+    if installed:
+        print(
+            f"\n{_ansi('dim')}Done. Run {_ansi('cyan')}ollama run {installed}{_ansi('reset')}"
+            f"{_ansi('dim')} to start using it.{_ansi('reset')}\n"
+        )
 
 
 def _ansi(code: str) -> str:
@@ -163,7 +174,7 @@ def _ansi(code: str) -> str:
     return codes.get(code, "")
 
 
-def _interactive_install(ranked, top_n: int, available_ram_gb: float = 0.0) -> None:
+def _interactive_install(ranked, top_n: int, available_ram_gb: float = 0.0) -> str | None:
     """
     Offer install with safe defaults.
 
@@ -215,8 +226,7 @@ def _interactive_install(ranked, top_n: int, available_ram_gb: float = 0.0) -> N
             f"{_ansi('cyan')}{default.model.full_tag}{_ansi('reset')} "
             f"({fit_note}, verified) via `ollama pull`?"
         ):
-            _confirm_and_pull(default.model.full_tag)
-            return
+            return _confirm_and_pull(default.model.full_tag)
 
         # User declined the safer default — optionally offer override
         if risky_top is not None and risky_top.model.full_tag != default.model.full_tag:
@@ -229,8 +239,7 @@ def _interactive_install(ranked, top_n: int, available_ram_gb: float = 0.0) -> N
                 f"or fail to load.{_ansi('reset')}\n{shortfall_line}",
                 default=False,
             ):
-                _confirm_and_pull(risky_top.model.full_tag)
-                return
+                return _confirm_and_pull(risky_top.model.full_tag)
     elif risky_top is not None:
         shortfall_line = _shortfall_line(risky_top)
         if _confirm(
@@ -241,8 +250,7 @@ def _interactive_install(ranked, top_n: int, available_ram_gb: float = 0.0) -> N
             f"or fail to load.{_ansi('reset')}\n{shortfall_line}",
             default=False,
         ):
-            _confirm_and_pull(risky_top.model.full_tag)
-            return
+            return _confirm_and_pull(risky_top.model.full_tag)
     else:
         print(
             f"{_ansi('yellow')}All top recommendations require manual download — "
@@ -309,7 +317,8 @@ def _interactive_install(ranked, top_n: int, available_ram_gb: float = 0.0) -> N
         f"Install {_ansi('cyan')}{chosen.model.full_tag}{_ansi('reset')} via `ollama pull`?",
         default=False,
     ):
-        _confirm_and_pull(chosen.model.full_tag)
+        return _confirm_and_pull(chosen.model.full_tag)
+    return None
 
 
 def run() -> None:
@@ -336,13 +345,7 @@ def run() -> None:
 
     # ── --pull ───────────────────────────────────────────────────────────────
     if args.pull:
-        print(f"\nPulling {_ansi('cyan')}{args.pull}{_ansi('reset')}…\n")
-        start_ollama_serve()
-        result, msg = pull_model(
-            args.pull,
-            on_output=lambda line: print(f"  {line}"),
-        )
-        print_download_result(result, msg)
+        _print_done(_confirm_and_pull(args.pull))
         return
 
     # ── Scan system ───────────────────────────────────────────────────────────
@@ -428,9 +431,7 @@ def run() -> None:
     )
 
     # ── Interactive download ──────────────────────────────────────────────────
-    _interactive_install(ranked, args.top, available_ram_gb=available_budget_gb(profile))
-
-    print(f"\n{_ansi('dim')}Done. Run {_ansi('cyan')}ollama run <model>{_ansi('reset')}{_ansi('dim')} to use an installed model.{_ansi('reset')}\n")
+    _print_done(_interactive_install(ranked, args.top, available_ram_gb=available_budget_gb(profile)))
 
 
 if __name__ == "__main__":
